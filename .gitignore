@@ -1,0 +1,20 @@
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# Model weights & datasets (too heavy for Git)
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.ckpt
+data/
+checkpoints/
+
+# Jupyter & IDE files
+.ipynb_checkpoints/
