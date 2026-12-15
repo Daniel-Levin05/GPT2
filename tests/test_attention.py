@@ -52,8 +52,27 @@ def test_registered_buffer_and_qkv_bias():
     assert mha_with_bias.W_key.bias is not None, "Expected W_key to have bias"
     assert mha_with_bias.W_value.bias is not None, "Expected W_value to have bias"
 
+def test_forward():
+    mha = MultiHeadAttention(d_in=64, d_out=64, context_length=16, dropout=0.1, num_heads=4)
+    out = mha(torch.rand(2,10,64))
+    assert out.shape == (2, 10, 64), f"Expected output shape to be (2, 10, 64), but got {out.shape}"
+    assert out.dtype == torch.float32, f"Expected output dtype to be torch.float32, but got {out.dtype}"
+
+    mha = MultiHeadAttention(d_in=32, d_out=64, context_length=16, dropout=0.1, num_heads=4)
+    out = mha(torch.rand(2,10,32))
+    assert out.shape == (2, 10, 64), f"Expected output shape to be (2, 10, 64), but got {out.shape}"
+    assert torch.isfinite(out).all(), f"Expected all output values to be finite, but got non-finite values in the output"
+    
+    try:
+        out = mha(torch.rand(2,17,32))
+        assert False, "Expected ValueError due to input context length exceeding maximum context length"
+    except ValueError as e:
+        assert str(e) == f"Input context length (17) exceeds maximum context length (16)", f"Unexpected error message: {str(e)}"
+    
+
 if __name__ == "__main__":
     test_multihead_attention_init_and_shapes()
     test_ValueError_on_invalid_num_heads()
     test_registered_buffer_and_qkv_bias()
+    test_forward()
     print("All tests passed!")
