@@ -41,10 +41,47 @@ class FeedForward(nn.Module):
         return self.layers(x)
 
 
-    
+# ---------------- Qwen3 components (Portfolio 3 owns this section) ----------------
 
-    
-     
+class RMSNorm(nn.Module):
+    """Root-mean-square normalization: x / rms(x) * scale. No mean subtraction, no shift.
+
+    Portfolio 2 also uses this class for QK-Norm (with dim = head_dim),
+    so it is worth implementing and merging first.
+    """
+
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.eps = eps
+        self.scale = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError("Portfolio 3: implement RMSNorm")
 
 
-    
+class SwiGLUFeedForward(nn.Module):
+    """Gated feed-forward: W2( SiLU(W1 x) * W3 x ).
+
+    hidden_dim defaults to about 8/3 * emb_dim so the parameter count stays close
+    to GPT-2's 4 * emb_dim MLP (three matrices instead of two).
+    """
+
+    def __init__(self, cfg: dict):
+        super().__init__()
+        emb_dim = cfg["emb_dim"]
+        hidden = cfg.get("ff_hidden_dim") or int(8 * emb_dim / 3)
+        self.hidden_dim = hidden
+        # Portfolio 3: create the three linear layers here (no bias, as in Qwen3).
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        raise NotImplementedError("Portfolio 3: implement SwiGLU")
+
+
+def make_norm(cfg: dict, dim: int) -> nn.Module:
+    """LayerNorm or RMSNorm, chosen by cfg["use_rmsnorm"]."""
+    return RMSNorm(dim) if cfg.get("use_rmsnorm", False) else LayerNorm(dim)
+
+
+def make_feedforward(cfg: dict) -> nn.Module:
+    """GPT-2 MLP or SwiGLU, chosen by cfg["use_swiglu"]."""
+    return SwiGLUFeedForward(cfg) if cfg.get("use_swiglu", False) else FeedForward(cfg)
