@@ -1,0 +1,420 @@
+diff --git a/attention.py b/attention.py
+index 7f02aa2..622fff3 100644
+--- a/attention.py
++++ b/attention.py
+@@ -1,30 +1,76 @@
+ import torch
+ import torch.nn as nn
+ 
++from layers import RMSNorm
++from rope import apply_rope
++
++
++def repeat_kv(x: torch.Tensor, n_rep: int) -> torch.Tensor:
++    """GQA: repeat each K/V head n_rep times so K and V match the number of query heads.
++
++    Args:
++        x: (batch, num_kv_heads, seq_len, head_dim)
++        n_rep: num_heads // num_kv_heads
++    Returns:
++        (batch, num_kv_heads * n_rep, seq_len, head_dim). Query heads 0..n_rep-1
++        share K/V head 0, the next n_rep share head 1, and so on.
++    """
++    if n_rep == 1:
++        return x  # plain multi-head attention, nothing to repeat
++    raise NotImplementedError("Portfolio 2: implement repeat_kv for GQA")
++
++
+ class MultiHeadAttention(nn.Module):
+-    """Causal multi-head self-attention layer."""
++    """Causal multi-head self-attention layer.
++
++    With the default arguments this is exactly the original GPT-2 attention.
++    The Qwen3 options are:
++      num_kv_heads < num_heads -> grouped-query attention (Portfolio 2)
++      use_qk_norm              -> RMSNorm on q and k per head (Portfolio 2)
++      use_rope                 -> rotary position embedding on q and k (Portfolio 1)
++    """
+ 
+     mask: torch.Tensor
+ 
+     def __init__(self, d_in: int, d_out: int, context_length: int,
+-                dropout: float, num_heads: int, qkv_bias: bool = True,):
++                dropout: float, num_heads: int, qkv_bias: bool = True,
++                num_kv_heads: int | None = None, use_qk_norm: bool = False,
++                use_rope: bool = False, rope_base: float = 10_000):
+         super().__init__()
+         # Ensure output dimension splits evenly across all attention heads
+         if d_out % num_heads != 0:
+             raise ValueError(f"d_out ({d_out}) must be divisible by num_heads ({num_heads})")
+-        
++
++        num_kv_heads = num_heads if num_kv_heads is None else num_kv_heads
++        if num_heads % num_kv_heads != 0:
++            raise ValueError(f"num_heads ({num_heads}) must be divisible by num_kv_heads ({num_kv_heads})")
++
+         self.d_out = d_out
+         self.num_heads = num_heads
++        self.num_kv_heads = num_kv_heads
+         self.head_dim = d_out // num_heads  # Dimension handled by each head
+         self.context_length = context_length
++        self.use_qk_norm = use_qk_norm
++        self.use_rope = use_rope
++        self.rope_base = rope_base
++
++        if use_rope and self.head_dim % 2 != 0:
++            raise ValueError(f"RoPE needs an even head_dim, got {self.head_dim}")
+ 
+-        # Linear projections for queries, keys, and values (d_in -> d_out)
++        # Linear projections. Queries keep num_heads heads; keys and values get
++        # num_kv_heads heads (equal to num_heads unless GQA is on).
++        kv_dim = num_kv_heads * self.head_dim
+         self.W_query = nn.Linear(in_features=d_in, out_features=d_out, bias=qkv_bias)
+-        self.W_key = nn.Linear(in_features=d_in, out_features=d_out, bias=qkv_bias)
+-        self.W_value = nn.Linear(in_features=d_in, out_features=d_out, bias=qkv_bias)
++        self.W_key = nn.Linear(in_features=d_in, out_features=kv_dim, bias=qkv_bias)
++        self.W_value = nn.Linear(in_features=d_in, out_features=kv_dim, bias=qkv_bias)
+         # Final linear layer to combine concatenated head outputs
+         self.out_proj = nn.Linear(in_features=d_out, out_features=d_out)
+ 
++        # QK-Norm: one RMSNorm over head_dim, shared by all heads (as in Qwen3)
++        if use_qk_norm:
++            self.q_norm = RMSNorm(self.head_dim)
++            self.k_norm = RMSNorm(self.head_dim)
++
+         # Dropout applied to attention weights for regularization
+         self.dropout = nn.Dropout(dropout)
+ 
+@@ -44,15 +90,26 @@ class MultiHeadAttention(nn.Module):
+         if T > self.context_length:
+             raise ValueError(f"Input context length ({T}) exceeds maximum context length ({self.context_length})")
+ 
+-        # Project input embeddings into queries, keys, and values: (B, T, d_out)
+-        Q = self.W_query(x)
+-        K = self.W_key(x)
+-        V = self.W_value(x)
++        # Project input embeddings into queries, keys, and values
++        Q = self.W_query(x)  # (B, T, num_heads * head_dim)
++        K = self.W_key(x)    # (B, T, num_kv_heads * head_dim)
++        V = self.W_value(x)  # (B, T, num_kv_heads * head_dim)
+ 
+-        # Split d_out into (num_heads, head_dim) and swap axes to (B, H, T, head_dim)
++        # Split into heads and swap axes to (B, heads, T, head_dim)
+         Q = Q.view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
+-        K = K.view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
+-        V = V.view(B, T, self.num_heads, self.head_dim).transpose(1, 2)
++        K = K.view(B, T, self.num_kv_heads, self.head_dim).transpose(1, 2)
++        V = V.view(B, T, self.num_kv_heads, self.head_dim).transpose(1, 2)
++
++        # ---- Qwen3 hooks. The order is fixed here: QK-Norm, then RoPE, then GQA repeat. ----
++        if self.use_qk_norm:                      # Portfolio 2
++            Q = self.q_norm(Q)
++            K = self.k_norm(K)
++        if self.use_rope:                         # Portfolio 1
++            Q = apply_rope(Q, self.rope_base)
++            K = apply_rope(K, self.rope_base)
++        n_rep = self.num_heads // self.num_kv_heads
++        K = repeat_kv(K, n_rep)                   # Portfolio 2
++        V = repeat_kv(V, n_rep)
+ 
+         # Compute unnormalized attention scores via dot product: (B, H, T, T)
+         attn_scores = Q @ K.transpose(2, 3)
+@@ -73,9 +130,3 @@ class MultiHeadAttention(nn.Module):
+         res = Z_heads.transpose(1, 2).contiguous().view(B, T, self.d_out)
+         res = self.out_proj(res)
+         return res
+-
+-        
+-
+-
+-
+-                        
+diff --git a/config.py b/config.py
+index 906a6eb..d300e7c 100644
+--- a/config.py
++++ b/config.py
+@@ -1,3 +1,16 @@
+ GPT_CONFIG_124M: dict
+-GPT_CONFIG_124M = {"vocab_size":50257, "context_length": 1024, "emb_dim": 768,
+-                   "n_heads": 12, "n_layers": 12, "drop_rate": 0.1, "qkv_bias": True}
++GPT_CONFIG_124M = {
++    "vocab_size": 50257, "context_length": 1024, "emb_dim": 768,
++    "n_heads": 12, "n_layers": 12, "drop_rate": 0.1, "qkv_bias": True,
++
++    # ---- Qwen3 components. All off = the original GPT-2. ----
++    # Code reads these with cfg.get(name, default), so configs without them still work.
++    "use_rope": False,       # Portfolio 1: rotary position embedding instead of learned positions
++    "rope_base": 10_000,     # Portfolio 1: RoPE frequency base (Qwen3 uses 1_000_000)
++    "use_gqa": False,        # Portfolio 2: grouped-query attention
++    "n_kv_heads": 12,        # Portfolio 2: number of K/V heads (used only when use_gqa is True)
++    "use_qk_norm": False,    # Portfolio 2: RMSNorm on q and k, per head, before RoPE
++    "use_rmsnorm": False,    # Portfolio 3: RMSNorm instead of LayerNorm
++    "use_swiglu": False,     # Portfolio 3: SwiGLU feed-forward instead of GELU MLP
++    "ff_hidden_dim": None,   # Portfolio 3: SwiGLU hidden size; None -> chosen in layers.py
++}
+diff --git a/embeddings.py b/embeddings.py
+index 7008904..0218f7e 100644
+--- a/embeddings.py
++++ b/embeddings.py
+@@ -2,16 +2,22 @@ import torch
+ import torch.nn as nn
+ 
+ class GPTEmbedding(nn.Module):
+-    def __init__(self, vocab_size: int, d_model: int, context_length: int) -> None:
++    def __init__(self, vocab_size: int, d_model: int, context_length: int,
++                 use_pos_emb: bool = True) -> None:
+         super().__init__()
+         self.token_embedding = nn.Embedding(vocab_size, d_model)
+-        self.position_embedding = nn.Embedding(context_length, d_model)
++        # use_pos_emb=False when RoPE is on (Portfolio 1): no learned position table at all
++        self.use_pos_emb = use_pos_emb
++        if use_pos_emb:
++            self.position_embedding = nn.Embedding(context_length, d_model)
+         self.context_length = context_length
+ 
+     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+         if input_ids.size(1) > self.context_length:
+             raise ValueError(f"Input sequence length {input_ids.size(1)} exceeds context length {self.context_length}.")
+         token_embeds = self.token_embedding(input_ids)
++        if not self.use_pos_emb:
++            return token_embeds
+         steps = torch.arange(input_ids.size(1), device=input_ids.device)
+         position_embeds = self.position_embedding(steps)
+         return token_embeds + position_embeds
+diff --git a/gpt.py b/gpt.py
+index 0721e55..709a65b 100644
+--- a/gpt.py
++++ b/gpt.py
+@@ -9,14 +9,16 @@ class GPTModel(nn.Module):
+     def __init__(self, cfg: dict):
+         super().__init__()
+         # Token + positional embeddings: maps token IDs to dense vectors
++        # With RoPE, position enters inside attention, so the learned position table is dropped
+         self.emb = embeddings.GPTEmbedding(vocab_size= cfg["vocab_size"],d_model= cfg["emb_dim"],
+-                                       context_length= cfg["context_length"])
++                                       context_length= cfg["context_length"],
++                                       use_pos_emb= not cfg.get("use_rope", False))
+         # Dropout applied to the combined embeddings
+         self.drop_emb = nn.Dropout(cfg["drop_rate"])
+         # Stack of n_layers sequential Transformer blocks
+         self.trf_blocks = nn.Sequential(*[transformer.TransformerBlock(cfg) for _ in range(cfg["n_layers"])])
+-        # Final LayerNorm after the last Transformer block (Pre-LN architecture)
+-        self.final_norm = layers.LayerNorm(cfg["emb_dim"])
++        # Final norm after the last Transformer block (Pre-LN architecture): LayerNorm or RMSNorm
++        self.final_norm = layers.make_norm(cfg, cfg["emb_dim"])
+         # Language modeling head: projects embeddings to vocabulary logits (no bias)
+         self.out_head = nn.Linear(cfg["emb_dim"], cfg["vocab_size"], bias=False)
+ 
+diff --git a/layers.py b/layers.py
+index a578c67..22f9c6f 100644
+--- a/layers.py
++++ b/layers.py
+@@ -41,10 +41,47 @@ class FeedForward(nn.Module):
+         return self.layers(x)
+ 
+ 
+-    
++# ---------------- Qwen3 components (Portfolio 3 owns this section) ----------------
+ 
+-    
+-     
++class RMSNorm(nn.Module):
++    """Root-mean-square normalization: x / rms(x) * scale. No mean subtraction, no shift.
+ 
++    Portfolio 2 also uses this class for QK-Norm (with dim = head_dim),
++    so it is worth implementing and merging first.
++    """
+ 
+-    
++    def __init__(self, dim: int, eps: float = 1e-6):
++        super().__init__()
++        self.eps = eps
++        self.scale = nn.Parameter(torch.ones(dim))
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        raise NotImplementedError("Portfolio 3: implement RMSNorm")
++
++
++class SwiGLUFeedForward(nn.Module):
++    """Gated feed-forward: W2( SiLU(W1 x) * W3 x ).
++
++    hidden_dim defaults to about 8/3 * emb_dim so the parameter count stays close
++    to GPT-2's 4 * emb_dim MLP (three matrices instead of two).
++    """
++
++    def __init__(self, cfg: dict):
++        super().__init__()
++        emb_dim = cfg["emb_dim"]
++        hidden = cfg.get("ff_hidden_dim") or int(8 * emb_dim / 3)
++        self.hidden_dim = hidden
++        # Portfolio 3: create the three linear layers here (no bias, as in Qwen3).
++
++    def forward(self, x: torch.Tensor) -> torch.Tensor:
++        raise NotImplementedError("Portfolio 3: implement SwiGLU")
++
++
++def make_norm(cfg: dict, dim: int) -> nn.Module:
++    """LayerNorm or RMSNorm, chosen by cfg["use_rmsnorm"]."""
++    return RMSNorm(dim) if cfg.get("use_rmsnorm", False) else LayerNorm(dim)
++
++
++def make_feedforward(cfg: dict) -> nn.Module:
++    """GPT-2 MLP or SwiGLU, chosen by cfg["use_swiglu"]."""
++    return SwiGLUFeedForward(cfg) if cfg.get("use_swiglu", False) else FeedForward(cfg)
+diff --git a/rope.py b/rope.py
+new file mode 100644
+index 0000000..68c64bd
+--- /dev/null
++++ b/rope.py
+@@ -0,0 +1,20 @@
++import torch
++
++# Portfolio 1 owns this file.
++
++
++def apply_rope(x: torch.Tensor, base: float = 10_000) -> torch.Tensor:
++    """Rotate x by its position along the sequence (rotary position embedding).
++
++    Args:
++        x: (batch, num_heads, seq_len, head_dim). num_heads may be any value,
++           so the same function serves both Q (n_heads) and K (n_kv_heads under GQA).
++           head_dim must be even.
++        base: frequency base (cfg["rope_base"]).
++
++    Returns:
++        A tensor of the same shape. Position t is rotated by angle t * theta_i
++        in each 2-D pair i of head_dim. Positions always start at 0
++        (we do not implement a KV-cache).
++    """
++    raise NotImplementedError("Portfolio 1: implement RoPE")
+diff --git a/tests/test_flags.py b/tests/test_flags.py
+new file mode 100644
+index 0000000..efe2a90
+--- /dev/null
++++ b/tests/test_flags.py
+@@ -0,0 +1,89 @@
++"""Tests for the Qwen3 flag skeleton.
++
++1. With every flag off the model must be exactly the original GPT-2
++   (same parameters, same outputs), so pretrained weights still load with strict=True.
++2. Each flag builds the right structure.
++3. A forward pass with each flag on. These are marked xfail until the owner implements
++   the component; when a component is done its test turns into XPASS, then remove the
++   xfail mark so the test guards it from then on.
++"""
++import pytest
++import torch
++
++import gpt
++
++BASE_CFG = {
++    "vocab_size": 100, "context_length": 16, "emb_dim": 32,
++    "n_heads": 4, "n_layers": 2, "drop_rate": 0.0, "qkv_bias": True,
++}
++
++ALL_OFF = {
++    "use_rope": False, "rope_base": 10_000,
++    "use_gqa": False, "n_kv_heads": 4,
++    "use_qk_norm": False, "use_rmsnorm": False,
++    "use_swiglu": False, "ff_hidden_dim": None,
++}
++
++
++def make_model(**flags):
++    torch.manual_seed(0)
++    return gpt.GPTModel({**BASE_CFG, **flags}).eval()
++
++
++def test_all_flags_off_is_original_gpt2():
++    original = make_model()            # config with no flag keys at all
++    flagged = make_model(**ALL_OFF)    # every flag present and False
++    assert original.state_dict().keys() == flagged.state_dict().keys()
++    flagged.load_state_dict(original.state_dict(), strict=True)
++
++    idx = torch.randint(0, BASE_CFG["vocab_size"], (2, 8))
++    with torch.no_grad():
++        assert torch.equal(original(idx), flagged(idx))
++
++
++def test_n_kv_heads_ignored_when_gqa_off():
++    model = make_model(use_gqa=False, n_kv_heads=2)
++    att = model.trf_blocks[0].att
++    assert att.num_kv_heads == BASE_CFG["n_heads"]
++
++
++def test_gqa_shrinks_key_value_projections():
++    model = make_model(use_gqa=True, n_kv_heads=2)
++    att = model.trf_blocks[0].att
++    head_dim = BASE_CFG["emb_dim"] // BASE_CFG["n_heads"]
++    assert att.W_query.out_features == BASE_CFG["emb_dim"]
++    assert att.W_key.out_features == 2 * head_dim
++    assert att.W_value.out_features == 2 * head_dim
++
++
++def test_gqa_rejects_uneven_groups():
++    with pytest.raises(ValueError):
++        make_model(use_gqa=True, n_kv_heads=3)   # 4 heads cannot split into 3 groups
++
++
++def test_rope_removes_learned_position_embedding():
++    model = make_model(use_rope=True)
++    assert not any("position_embedding" in name for name, _ in model.named_parameters())
++
++
++FLAG_CASES = {
++    "rope": {"use_rope": True},
++    "gqa": {"use_gqa": True, "n_kv_heads": 2},
++    "qk_norm": {"use_qk_norm": True},
++    "rmsnorm": {"use_rmsnorm": True},
++    "swiglu": {"use_swiglu": True},
++    "all_qwen3": {"use_rope": True, "use_gqa": True, "n_kv_heads": 2,
++                  "use_qk_norm": True, "use_rmsnorm": True, "use_swiglu": True},
++}
++
++
++@pytest.mark.xfail(raises=NotImplementedError, strict=False,
++                   reason="component not implemented yet")
++@pytest.mark.parametrize("flags", FLAG_CASES.values(), ids=FLAG_CASES.keys())
++def test_forward_with_flag(flags):
++    model = make_model(**flags)
++    idx = torch.randint(0, BASE_CFG["vocab_size"], (2, 8))
++    with torch.no_grad():
++        out = model(idx)
++    assert out.shape == (2, 8, BASE_CFG["vocab_size"])
++    assert torch.isfinite(out).all()
+diff --git a/transformer.py b/transformer.py
+index eb27f29..e3622b6 100644
+--- a/transformer.py
++++ b/transformer.py
+@@ -1,7 +1,7 @@
+ import torch
+ import torch.nn as nn
+ from attention import MultiHeadAttention
+-from layers import FeedForward, LayerNorm
++from layers import make_feedforward, make_norm
+ 
+ 
+ 
+@@ -17,12 +17,17 @@ class TransformerBlock(nn.Module):
+             dropout=cfg["drop_rate"],
+             num_heads=cfg["n_heads"],
+             qkv_bias=cfg["qkv_bias"],
++            # Qwen3 options (all off by default = GPT-2)
++            num_kv_heads=cfg.get("n_kv_heads", cfg["n_heads"]) if cfg.get("use_gqa", False) else cfg["n_heads"],
++            use_qk_norm=cfg.get("use_qk_norm", False),
++            use_rope=cfg.get("use_rope", False),
++            rope_base=cfg.get("rope_base", 10_000),
+         )
+-        # Position-wise feed-forward network
+-        self.ff = FeedForward(cfg)
+-        # Separate LayerNorm layers for Pre-LN architecture (before attention and before FF)
+-        self.norm1 = LayerNorm(cfg["emb_dim"])
+-        self.norm2 = LayerNorm(cfg["emb_dim"])
++        # Position-wise feed-forward network: GPT-2 MLP or SwiGLU (cfg["use_swiglu"])
++        self.ff = make_feedforward(cfg)
++        # Separate norm layers for Pre-LN architecture: LayerNorm or RMSNorm (cfg["use_rmsnorm"])
++        self.norm1 = make_norm(cfg, cfg["emb_dim"])
++        self.norm2 = make_norm(cfg, cfg["emb_dim"])
+         # Dropout applied before adding back the residual (skip) connection
+         self.drop_shortcut = nn.Dropout(cfg["drop_rate"])
+ 
