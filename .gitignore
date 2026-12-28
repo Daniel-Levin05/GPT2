@@ -15,6 +15,7 @@ env/
 *.ckpt
 data/
 checkpoints/
+the-verdict.txt
 
 # Jupyter & IDE files
 .ipynb_checkpoints/
